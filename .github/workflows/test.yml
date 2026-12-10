@@ -1,0 +1,77 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run advisor server unit and protocol tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate shell scripts syntax
+        run: bash -n install.sh uninstall.sh
+
+      - name: Smoke-test install.sh and uninstall.sh in isolated directory
+        run: |
+          TMP_CFG="$(mktemp -d)"
+          trap 'rm -rf "$TMP_CFG"' EXIT
+          cat <<'JSON' > "$TMP_CFG/mcp_config.json"
+          {
+            "mcpServers": {
+              "other-server": {
+                "command": "echo",
+                "args": ["keep-me"]
+              }
+            }
+          }
+          JSON
+
+          ./install.sh --config-dir "$TMP_CFG"
+          test -f "$TMP_CFG/mcp/advisor_server.py"
+          test -f "$TMP_CFG/skills/advisor/SKILL.md"
+          test -f "$TMP_CFG/agents/advisor-researcher/agent.md"
+          test -f "$TMP_CFG/agents/advisor-worker/agent.md"
+          test -f "$TMP_CFG/mcp_config.json"
+
+          # Overwrite guard without --force must fail
+          if ./install.sh --config-dir "$TMP_CFG" >/dev/null 2>&1; then
+            echo "install.sh unexpectedly overwrote existing files without --force" >&2
+            exit 1
+          fi
+
+          ./install.sh --link --force --config-dir "$TMP_CFG"
+          test -L "$TMP_CFG/mcp/advisor_server.py"
+          test -L "$TMP_CFG/skills/advisor/SKILL.md"
+          python3 -c '
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert "other-server" in data["mcpServers"]
+          assert "advisor" in data["mcpServers"]
+          ' "$TMP_CFG/mcp_config.json"
+
+          ./uninstall.sh --config-dir "$TMP_CFG"
+          for p in mcp/advisor_server.py skills/advisor agents/advisor-researcher agents/advisor-worker; do
+            test ! -e "$TMP_CFG/$p"
+            test ! -L "$TMP_CFG/$p"
+          done
+          python3 -c '
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert "other-server" in data["mcpServers"]
+          assert "advisor" not in data["mcpServers"]
+          ' "$TMP_CFG/mcp_config.json"
