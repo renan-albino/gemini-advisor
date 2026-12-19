@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -28,8 +29,10 @@ ESCALATED_MODELS = (
 )
 VALID_PHASES = ("triage", "stuck", "pivot", "final", "custom")
 CHILD_ENV_VAR = "AGY_ADVISOR_CHILD"
-# Keep inline `-p` argument safely below Linux's 128 KiB MAX_ARG_STRLEN limit.
-MAX_PROMPT_BYTES = 96 * 1024
+# Keep inline `-p` argument safely below OS argv limits (Linux 128 KiB, Windows 32 KiB).
+MAX_PROMPT_BYTES = 24 * 1024 if os.name == "nt" else 96 * 1024
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+_WSL_UNC_RE = re.compile(r"^(?:\\\\|//)(?:wsl\$|wsl\.localhost)[\\/][^\\/]+(?:[\\/](.*))?$", re.IGNORECASE)
 
 ADVISOR_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -200,13 +203,104 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _is_wsl() -> bool:
+    """Return True when running inside Windows Subsystem for Linux (WSL)."""
+    if os.name != "posix":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        proc_version = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+        return "microsoft" in proc_version.lower()
+    except OSError:
+        return False
+
+
+def _wslpath_to_unix(raw_path: str) -> str | None:
+    """Translate a Windows path to a WSL POSIX path using `wslpath -u` when available."""
+    wslpath_bin = shutil.which("wslpath")
+    if not wslpath_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [wslpath_bin, "-u", raw_path],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            translated = proc.stdout.strip()
+            if translated:
+                return translated
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _translate_path_for_runtime(
+    raw_path: str, *, allow_relative_backslash: bool = False
+) -> str:
+    """Translate Windows host paths to Linux paths when running inside WSL."""
+    cleaned = raw_path.strip()
+    if not cleaned or not _is_wsl():
+        return cleaned
+
+    unc_match = _WSL_UNC_RE.match(cleaned)
+    if unc_match:
+        converted = _wslpath_to_unix(cleaned)
+        if converted:
+            return converted
+        rest = (unc_match.group(1) or "").replace("\\", "/").lstrip("/")
+        return "/" + rest
+
+    drive_match = _WIN_DRIVE_RE.match(cleaned)
+    if drive_match:
+        converted = _wslpath_to_unix(cleaned)
+        if converted:
+            return converted
+        drive = drive_match.group(1).lower()
+        rest = (drive_match.group(2) or "").replace("\\", "/").lstrip("/")
+        return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+
+    if allow_relative_backslash and "\\" in cleaned and not cleaned.startswith("/"):
+        if not Path(cleaned).exists():
+            return cleaned.replace("\\", "/")
+
+    return cleaned
+
+
 def _resolve_agy_bin() -> str:
     """Locate the `agy` CLI executable."""
     found = shutil.which("agy")
     if found:
         return found
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        win_candidates: list[Path] = []
+        if local_app_data:
+            win_candidates.extend(
+                [
+                    Path(local_app_data) / "agy" / "bin" / "agy.exe",
+                    Path(local_app_data) / "agy" / "bin" / "agy.cmd",
+                ]
+            )
+        win_candidates.extend(
+            [
+                Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+                Path.home() / ".local" / "bin" / "agy.exe",
+                Path.home() / ".local" / "bin" / "agy.cmd",
+            ]
+        )
+        for candidate in win_candidates:
+            if candidate.is_file():
+                return str(candidate)
+        return "agy"
     fallback = Path.home() / ".local" / "bin" / "agy"
-    if fallback.exists():
+    if fallback.is_file() and os.access(fallback, os.X_OK):
         return str(fallback)
     return "agy"
 
@@ -221,7 +315,8 @@ def _validate_workspace_dir(
         return str(Path.home()), None
     if not isinstance(workspace_path, str):
         return None, "Error: `workspace_path` must be a string path."
-    candidate = Path(workspace_path.strip()).expanduser()
+    translated = _translate_path_for_runtime(workspace_path)
+    candidate = Path(translated).expanduser()
     if not candidate.is_dir():
         return None, f"Error: `workspace_path` does not exist or is not a directory: {candidate}"
     return str(candidate.resolve()), None
@@ -292,7 +387,8 @@ def _read_file_excerpts(
         if remaining <= 0:
             chunks.append("... [remaining files omitted due to context budget]")
             break
-        target = Path(raw_path).expanduser()
+        translated = _translate_path_for_runtime(raw_path, allow_relative_backslash=True)
+        target = Path(translated).expanduser()
         if not target.is_absolute():
             target = base / target
         if not target.is_file():
@@ -312,6 +408,8 @@ def _run_git(cwd: str, args: list[str], timeout: int = 15) -> tuple[int, str, st
             ["git", "-C", cwd, "-c", "core.quotepath=false", *args],
             stdin=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -377,13 +475,32 @@ def _prioritize_review_files(
     return ordered
 
 
+def _normalize_touched_paths(workspace_dir: str, files_touched: list[str] | None) -> list[str]:
+    """Translate touched paths for WSL and make in-workspace paths workspace-relative."""
+    base = Path(workspace_dir).resolve()
+    result: list[str] = []
+    for raw_path in _normalize_str_list(files_touched):
+        translated = _translate_path_for_runtime(raw_path, allow_relative_backslash=True)
+        candidate = Path(translated).expanduser()
+        if candidate.is_absolute():
+            try:
+                rel = candidate.resolve().relative_to(base)
+                result.append(rel.as_posix())
+                continue
+            except ValueError:
+                result.append(translated)
+                continue
+        result.append(translated)
+    return result
+
+
 def _collect_review_context(
     workspace_dir: str,
     base_ref: str = "HEAD",
     files_touched: list[str] | None = None,
 ) -> str:
     """Collect git status, diff, and untracked/non-diffed touched files for review."""
-    touched_list = _normalize_str_list(files_touched)
+    touched_list = _normalize_touched_paths(workspace_dir, files_touched)
     sections: list[str] = []
     rc, _, _ = _run_git(workspace_dir, ["rev-parse", "--is-inside-work-tree"])
     in_git = rc == 0
@@ -462,21 +579,41 @@ def _collect_review_context(
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     """Terminate an entire process group cleanly and close pipes after timeout."""
     try:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
+        if os.name == "nt":
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
             except OSError:
                 pass
             try:
-                proc.wait(timeout=2)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
     finally:
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
@@ -562,18 +699,30 @@ def _run_agy(
 
     env = dict(os.environ)
     env[CHILD_ENV_VAR] = "1"
+    if os.name == "posix":
+        local_bin = str(Path.home() / ".local" / "bin")
+        current_path = env.get("PATH", "")
+        path_parts = current_path.split(os.pathsep) if current_path else []
+        if local_bin not in path_parts:
+            env["PATH"] = f"{local_bin}{os.pathsep}{current_path}" if current_path else local_bin
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": cwd,
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=cwd,
-            env=env,
-            start_new_session=True,
-        )
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except OSError as exc:
         return False, {"error": f"Failed to execute agy: {exc}", "model": model}
 

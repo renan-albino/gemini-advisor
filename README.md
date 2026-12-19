@@ -36,8 +36,10 @@ flowchart LR
 antigravity-advisor/
 ├── README.md                          # Guia principal e instalação rápida
 ├── LICENSE                            # Licença MIT
-├── install.sh                         # Instalador (cópia ou --link para desenvolvimento)
-├── uninstall.sh                       # Desinstalador limpo
+├── install.sh                         # Instalador Linux/macOS/WSL (cópia, --link ou --install-deps)
+├── uninstall.sh                       # Desinstalador Linux/macOS/WSL
+├── install.ps1                        # Instalador Windows via WSL (instala Python/Git/agy no WSL + MCP bridge)
+├── uninstall.ps1                      # Desinstalador Windows + WSL
 ├── mcp/
 │   └── advisor_server.py              # Servidor MCP stdio (Python stdlib, zero dependências)
 ├── skills/
@@ -67,18 +69,45 @@ antigravity-advisor/
 - **Antigravity CLI (`agy`)** instalada e autenticada no `PATH` (o servidor MCP executa `agy -p` em modo headless com suas credenciais locais).
 - **Python 3.10+** (apenas biblioteca padrão — nenhum `pip install` necessário).
 - **Git** (usado pelo `run_reviewer` para coletar `git status` e `git diff`).
-- **Linux ou macOS** (scripts `.sh` e limpeza de *process group* POSIX via `os.killpg`).
+- **Linux, macOS ou Windows (via WSL):**
+  - No **Windows**, o instalador `install.ps1` roda o servidor MCP, Python, Git e a CLI `agy` dentro do **WSL** (`wsl.exe`) e traduz automaticamente caminhos Windows (`C:\...`, `\\wsl.localhost\...`) para caminhos POSIX. Basta ter uma distribuição Linux no WSL (`wsl --install -d Ubuntu`).
 
 ---
 
 ## Instalação rápida
 
-### Uso padrão (cópia para `~/.gemini/config/`)
+### Windows (via WSL — recomendado no Windows)
+
+No PowerShell (não precisa instalar Python, Git nem `agy` no Windows — tudo roda pelo WSL):
+
+```powershell
+# Se ainda não tiver WSL com Ubuntu instalado:
+# wsl --install -d Ubuntu
+
+git clone https://github.com/renan-albino/gemini-advisor.git
+cd gemini-advisor
+.\install.ps1
+```
+
+Se já houver uma instalação anterior, use `.\install.ps1 -Force`. Para escolher uma distribuição WSL específica, use `.\install.ps1 -Distro Ubuntu-22.04`.
+
+O `install.ps1` automaticamente:
+1. Garante `python3` (3.10+), `git`, `curl` e a CLI `agy` instalados dentro do WSL (use `-SkipDeps` para pular).
+2. Instala a skill `/advisor`, os subagentes e o servidor MCP tanto no WSL (`~/.gemini/config/`) quanto no Windows (`%USERPROFILE%\.gemini\config\`).
+3. Configura o `mcp_config.json` do Windows para executar `advisor_server.py` via `wsl.exe -d <distro> -- python3 ...`.
+
+> **Primeira autenticação da CLI no WSL:** se ainda não tiver feito login na CLI `agy` dentro do WSL, rode uma vez:
+> ```powershell
+> wsl -- ~/.local/bin/agy
+> ```
+> conclua o login com Google e saia com `Ctrl+D` duas vezes. Depois **reinicie o Antigravity**.
+
+### Linux / macOS / direto no WSL (cópia para `~/.gemini/config/`)
 
 ```bash
-git clone https://github.com/<seu-usuario>/antigravity-advisor.git
-cd antigravity-advisor
-./install.sh
+git clone https://github.com/renan-albino/gemini-advisor.git
+cd gemini-advisor
+./install.sh --install-deps
 ```
 
 Se já houver uma instalação anterior e você quiser sobrescrever:
@@ -148,11 +177,19 @@ bash -n install.sh uninstall.sh
 
 ## Desinstalação
 
+**Windows (via WSL):**
+
+```powershell
+.\uninstall.ps1
+```
+
+**Linux / macOS / WSL:**
+
 ```bash
 ./uninstall.sh
 ```
 
-Remove apenas os arquivos do `advisor` em `~/.gemini/config/` e desregistra a entrada `advisor` em `~/.gemini/config/mcp_config.json`, sem tocar em outras skills, regras ou servidores MCP.
+Remove apenas os arquivos do `advisor` em `~/.gemini/config/` (e no Windows `%USERPROFILE%\.gemini\config\`) e desregistra a entrada `advisor` em `mcp_config.json`, sem tocar em outras skills, regras ou servidores MCP.
 
 ---
 

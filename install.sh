@@ -7,6 +7,7 @@ CONFIG_DIR="${DEFAULT_CONFIG_DIR}"
 MODE="copy"
 FORCE=0
 SKIP_MCP=0
+INSTALL_DEPS=0
 
 usage() {
   cat <<'EOF'
@@ -19,6 +20,7 @@ Options:
   --link               Symlink files from this repository instead of copying (dev mode)
   --force              Overwrite existing advisor files/links in the target directory
   --config-dir <path>  Target Antigravity config directory (default: ~/.gemini/config)
+  --install-deps       Install missing runtime dependencies (python3/git/agy CLI) automatically
   --skip-mcp           Install files only without modifying mcp_config.json
   -h, --help           Show this help message
 EOF
@@ -42,6 +44,10 @@ while [[ $# -gt 0 ]]; do
       CONFIG_DIR="$2"
       shift 2
       ;;
+    --install-deps)
+      INSTALL_DEPS=1
+      shift
+      ;;
     --skip-mcp)
       SKIP_MCP=1
       shift
@@ -58,8 +64,66 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+export PATH="${HOME}/.local/bin:${PATH}"
+
+ensure_linux_packages() {
+  local missing=()
+  if ! command -v python3 >/dev/null 2>&1; then missing+=("python3"); fi
+  if ! command -v git >/dev/null 2>&1; then missing+=("git"); fi
+  if ! command -v curl >/dev/null 2>&1; then missing+=("curl"); fi
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    return 0
+  fi
+  echo "Installing missing packages: ${missing[*]}"
+  local prefix=()
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    if command -v sudo >/dev/null 2>&1; then
+      prefix=(sudo)
+    else
+      echo "Error: missing packages (${missing[*]}) and 'sudo' is unavailable." >&2
+      exit 1
+    fi
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    "${prefix[@]}" apt-get update -qq
+    "${prefix[@]}" apt-get install -y "${missing[@]}"
+  elif command -v dnf >/dev/null 2>&1; then
+    "${prefix[@]}" dnf install -y "${missing[@]}"
+  elif command -v pacman >/dev/null 2>&1; then
+    "${prefix[@]}" pacman -Sy --noconfirm "${missing[@]}"
+  elif command -v brew >/dev/null 2>&1; then
+    brew install "${missing[@]}"
+  else
+    echo "Error: could not detect a supported package manager to install: ${missing[*]}" >&2
+    exit 1
+  fi
+}
+
+ensure_agy_cli() {
+  if [[ -L "${HOME}/.local/bin/agy" && ! -e "${HOME}/.local/bin/agy" ]]; then
+    echo "Removing broken symlink: ${HOME}/.local/bin/agy"
+    rm -f "${HOME}/.local/bin/agy"
+  fi
+  if command -v agy >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "Installing Antigravity CLI (agy)..."
+  curl -fsSL https://antigravity.google/cli/install.sh | bash
+  export PATH="${HOME}/.local/bin:${PATH}"
+  for rc in "${HOME}/.bashrc" "${HOME}/.zshrc"; do
+    if [[ -f "$rc" ]] && ! grep -q '\.local/bin' "$rc"; then
+      printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
+    fi
+  done
+}
+
+if [[ "$INSTALL_DEPS" -eq 1 ]]; then
+  ensure_linux_packages
+  ensure_agy_cli
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "Error: python3 is required (3.10+)." >&2
+  echo "Error: python3 is required (3.10+). Re-run with --install-deps or install Python 3.10+." >&2
   exit 1
 fi
 

@@ -42,8 +42,13 @@ No Linux, um único argumento em `argv` (como `-p <prompt>`) tem limite de **128
 - Em repositórios recém-inicializados (sem commit `HEAD`), coleta tanto `git diff --cached` (staged) quanto `git diff` (unstaged).
 - Evita duplicar arquivos já cobertos pelo `git diff`, lendo o conteúdo completo apenas de arquivos não rastreados (`??`) ou quando não há diff/Git.
 
+### Suporte a Windows via WSL (`wsl.exe` bridge)
+No Windows, o `install.ps1` registra o servidor MCP em `%USERPROFILE%\.gemini\config\mcp_config.json` executando `wsl.exe -d <distro> -- python3 ~/.gemini/config/mcp/advisor_server.py`.
+- Quando `advisor_server.py` detecta execução dentro do WSL (`WSL_DISTRO_NAME`, `WSL_INTEROP` ou `/proc/version`), traduz automaticamente caminhos recebidos do Antigravity Windows (`C:\...`, `C:/...`, `\\wsl$\<distro>\...`, `\\wsl.localhost\<distro>\...` e caminhos relativos com `\`) via `wslpath -u` (com fallback em Python puro) antes de validar o workspace, ler arquivos ou executar `git`.
+- Também inclui `~/.local/bin` no `PATH` dos processos filhos para que a CLI `agy` funcione mesmo em invocações não-interativas de `wsl.exe`.
+
 ### Limpeza de processos e *framing* `stdio`
-- Cada chamada `agy -p` roda com `stdin=subprocess.DEVNULL` e `start_new_session=True` em um *process group* isolado. Em caso de timeout, `_terminate_process_group` envia `SIGTERM` → `SIGKILL` ao grupo inteiro (`os.killpg`) e fecha `stdout`/`stderr`.
+- Cada chamada `agy -p` roda com `stdin=subprocess.DEVNULL` em um *process group* isolado (`start_new_session=True` no POSIX / `CREATE_NEW_PROCESS_GROUP` no Windows). Em caso de timeout, `_terminate_process_group` encerra o grupo inteiro (`os.killpg` no POSIX ou `taskkill /F /T /PID` no Windows) e fecha `stdout`/`stderr`.
 - `_read_message` opera sobre `sys.stdin.buffer` (binário), suportando tanto NDJSON padrão do MCP *stdio* quanto headers `Content-Length` contados exatamente em **bytes UTF-8**.
 
 ---

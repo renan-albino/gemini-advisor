@@ -13,6 +13,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SERVER_PATH = REPO_ROOT / "mcp" / "advisor_server.py"
@@ -139,6 +140,79 @@ class AdvisorServerUnitTests(unittest.TestCase):
         assert proc.stdout is not None and proc.stderr is not None
         self.assertTrue(proc.stdout.closed)
         self.assertTrue(proc.stderr.closed)
+
+    def test_translate_path_for_runtime_under_wsl(self) -> None:
+        with (
+            mock.patch.object(self.mod, "_is_wsl", return_value=True),
+            mock.patch.object(self.mod, "_wslpath_to_unix", return_value=None),
+        ):
+            self.assertEqual(
+                self.mod._translate_path_for_runtime(r"C:\Users\Desktop\project"),
+                "/mnt/c/Users/Desktop/project",
+            )
+            self.assertEqual(
+                self.mod._translate_path_for_runtime("D:/work/app"),
+                "/mnt/d/work/app",
+            )
+            self.assertEqual(
+                self.mod._translate_path_for_runtime("C:"),
+                "/mnt/c",
+            )
+            self.assertEqual(
+                self.mod._translate_path_for_runtime(r"\\wsl$\Ubuntu-22.04\home\user\repo"),
+                "/home/user/repo",
+            )
+            self.assertEqual(
+                self.mod._translate_path_for_runtime(r"\\wsl.localhost\Ubuntu-22.04\home\user\repo"),
+                "/home/user/repo",
+            )
+            self.assertEqual(
+                self.mod._translate_path_for_runtime(r"src\auth\login.py", allow_relative_backslash=True),
+                "src/auth/login.py",
+            )
+            self.assertEqual(
+                self.mod._translate_path_for_runtime("/home/user/already-posix"),
+                "/home/user/already-posix",
+            )
+
+        with (
+            mock.patch.object(self.mod, "_is_wsl", return_value=True),
+            mock.patch.object(self.mod, "_wslpath_to_unix", return_value="/custom/c/proj"),
+        ):
+            self.assertEqual(
+                self.mod._translate_path_for_runtime(r"C:\proj"),
+                "/custom/c/proj",
+            )
+
+        with mock.patch.object(self.mod, "_is_wsl", return_value=False):
+            self.assertEqual(
+                self.mod._translate_path_for_runtime(r"C:\Users\Desktop\project"),
+                r"C:\Users\Desktop\project",
+            )
+
+    def test_normalize_touched_paths_maps_wsl_abs_to_workspace_relative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            resolved_tmp = str(pathlib.Path(tmpdir).resolve())
+            with (
+                mock.patch.object(self.mod, "_is_wsl", return_value=True),
+                mock.patch.object(
+                    self.mod,
+                    "_wslpath_to_unix",
+                    side_effect=lambda p: (
+                        f"{resolved_tmp}/src/app.py"
+                        if p == r"C:\proj\src\app.py"
+                        else "/mnt/d/outside.py"
+                    ),
+                ),
+            ):
+                normalized = self.mod._normalize_touched_paths(
+                    resolved_tmp,
+                    [r"C:\proj\src\app.py", r"src\utils.py", r"D:\outside.py"],
+                )
+                self.assertEqual(
+                    normalized,
+                    ["src/app.py", "src/utils.py", "/mnt/d/outside.py"],
+                )
 
 
 class AdvisorServerStdioProtocolTests(unittest.TestCase):

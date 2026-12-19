@@ -75,3 +75,23 @@ jobs:
           assert "other-server" in data["mcpServers"]
           assert "advisor" not in data["mcpServers"]
           ' "$TMP_CFG/mcp_config.json"
+
+  test-windows-scripts:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate PowerShell scripts syntax
+        shell: pwsh
+        run: |
+          foreach ($file in @("install.ps1", "uninstall.ps1")) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+            Write-Host "Syntax OK: $file"
+          }
+          .\install.ps1 -Help | Out-Null
+          .\uninstall.ps1 -Help | Out-Null
